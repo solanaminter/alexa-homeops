@@ -11,9 +11,14 @@ import copy
 import hashlib
 import json
 import os
+import sys
+import threading
 import time
 import uuid
+from collections import deque
+from operator import index
 from pathlib import Path
+from typing import TextIO
 
 # ---------------------------------------------------------------------------
 # Scopes: every tool declares the scope(s) it needs; the server enforces them.
@@ -78,6 +83,8 @@ class Store:
         self._state_file = self.dir / "state.json"
         self._audit_file = self.dir / "audit.jsonl"
         self._approvals_file = self.dir / "approvals.json"
+        self._audit_lock = threading.Lock()
+        self._audit_tail: tuple[tuple[int, int, int, int], int, str] | None = None
         if not self._state_file.exists():
             seed = json.loads(SEED_PATH.read_text())
             self._state_file.write_text(json.dumps(seed, indent=2))
@@ -98,53 +105,85 @@ class Store:
         return state
 
     # -- audit ------------------------------------------------------------
-    def _last_hash(self) -> str:
-        if not self._audit_file.exists():
-            return "GENESIS"
+    @staticmethod
+    def _audit_version(f: TextIO) -> tuple[int, int, int, int]:
+        stat = os.fstat(f.fileno())
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
+    def _scan_audit_tail(f: TextIO) -> tuple[int, str, bool]:
+        count = 0
         last = None
-        with self._audit_file.open() as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    last = line
-        if last is None:
-            return "GENESIS"
-        return json.loads(last)["entry_hash"]
+        raw = ""
+        f.seek(0)
+        for raw in f:
+            line = raw.strip()
+            if line:
+                count += 1
+                last = line
+        prev = json.loads(last)["entry_hash"] if last else "GENESIS"
+        return count, prev, not raw or raw.endswith("\n")
 
     def audit(self, tool: str, args: dict, result_summary: str,
               scopes: list[str], approval_id: str | None = None) -> dict:
-        prev = self._last_hash()
-        entry = {
-            "seq": self._audit_count() + 1,
-            "ts": time.time(),
-            "tool": tool,
-            "args": _redact(args),
-            "result_summary": result_summary,
-            "scopes": scopes,
-            "approval_id": approval_id,
-            "prev_hash": prev,
-        }
-        payload = json.dumps(entry, sort_keys=True)
-        entry["entry_hash"] = hashlib.sha256((prev + payload).encode()).hexdigest()
-        with self._audit_file.open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-        return entry
-
-    def _audit_count(self) -> int:
-        if not self._audit_file.exists():
-            return 0
-        n = 0
-        with self._audit_file.open() as f:
-            for line in f:
-                if line.strip():
-                    n += 1
-        return n
+        with self._audit_lock:
+            cached, self._audit_tail = self._audit_tail, None
+            with self._audit_file.open("a+") as f:
+                version = self._audit_version(f)
+                if cached is not None and cached[0] == version:
+                    _, count, prev = cached
+                    complete = True
+                else:
+                    count, prev, complete = self._scan_audit_tail(f)
+                    complete = complete and self._audit_version(f) == version
+                entry = {
+                    "seq": count + 1,
+                    "ts": time.time(),
+                    "tool": tool,
+                    "args": _redact(args),
+                    "result_summary": result_summary,
+                    "scopes": scopes,
+                    "approval_id": approval_id,
+                    "prev_hash": prev,
+                }
+                payload = json.dumps(entry, sort_keys=True)
+                entry["entry_hash"] = hashlib.sha256((prev + payload).encode()).hexdigest()
+                row = json.dumps(entry)
+                f.write(row + "\n")
+                f.flush()
+                updated = self._audit_version(f)
+                expected_size = version[2] + len((row + os.linesep).encode(f.encoding))
+            if complete and updated[2] == expected_size:
+                self._audit_tail = updated, count + 1, entry["entry_hash"]
+            return entry
 
     def get_audit(self, limit: int = 50) -> list[dict]:
-        if not self._audit_file.exists():
-            return []
-        entries = [json.loads(l) for l in self._audit_file.open() if l.strip()]
-        return entries[-limit:]
+        return self._read_audit(limit, verify=False)[2]
+
+    def verify_and_read_audit(self, limit: int = 50) -> tuple[bool, int, list[dict]]:
+        """Verify the full chain and collect the requested entries in one pass."""
+        return self._read_audit(limit, verify=True)
+
+    def _read_audit(self, limit: int, *, verify: bool) -> tuple[bool, int, list[dict]]:
+        try:
+            f = self._audit_file.open()
+        except FileNotFoundError:
+            return True, 0, []
+        valid, checked, prev = True, 0, "GENESIS"
+        with f:
+            tail = limit is not None and limit > 0
+            entries = deque(maxlen=min(index(limit), sys.maxsize)) if tail else []
+            for line in f:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if verify and valid:
+                    valid = _audit_entry_valid(entry, prev)
+                    if valid:
+                        checked += 1
+                        prev = entry["entry_hash"]
+                entries.append(entry)
+        return valid, checked, list(entries) if tail else entries[-limit:]
 
     def verify_chain(self) -> tuple[bool, int]:
         """Replay the hash chain. Returns (ok, entries_checked)."""
@@ -152,19 +191,15 @@ class Store:
         n = 0
         if not self._audit_file.exists():
             return True, 0
-        for line in self._audit_file.open():
-            line = line.strip()
-            if not line:
-                continue
-            entry = json.loads(line)
-            digest = entry.pop("entry_hash")
-            payload = json.dumps(entry, sort_keys=True)
-            if entry.get("prev_hash") != prev:
-                return False, n
-            if hashlib.sha256((prev + payload).encode()).hexdigest() != digest:
-                return False, n
-            prev = digest
-            n += 1
+        with self._audit_file.open() as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if not _audit_entry_valid(entry, prev):
+                    return False, n
+                prev = entry["entry_hash"]
+                n += 1
         return True, n
 
     # -- approvals ----------------------------------------------------------
@@ -208,8 +243,17 @@ class Store:
         seed = json.loads(SEED_PATH.read_text())
         self._state_file.write_text(json.dumps(seed, indent=2))
         self._approvals_file.write_text(json.dumps({"pending": {}}))
-        if self._audit_file.exists():
-            self._audit_file.unlink()
+        with self._audit_lock:
+            self._audit_tail = None
+            self._audit_file.unlink(missing_ok=True)
+
+
+def _audit_entry_valid(entry: dict, prev: str) -> bool:
+    fields = entry.copy()
+    digest = fields.pop("entry_hash")
+    payload = json.dumps(fields, sort_keys=True)
+    return (fields.get("prev_hash") == prev
+            and hashlib.sha256((prev + payload).encode()).hexdigest() == digest)
 
 
 def _redact(args: dict) -> dict:
