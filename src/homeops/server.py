@@ -276,9 +276,9 @@ def approvals_decide(approval_id: str, decision: str, decided_by: str = "user") 
 @_tool("audit_get_log")
 def audit_get_log(limit: int = 20) -> dict:
     """Read the immutable audit log (most recent entries)."""
-    ok, checked = store.verify_chain()
+    ok, checked, entries = store.verify_and_read_audit(limit)
     return {"status": "ok", "chain_valid": ok, "entries_checked": checked,
-            "entries": store.get_audit(limit)}
+            "entries": entries}
 
 
 @_tool("permissions_get_scopes")
